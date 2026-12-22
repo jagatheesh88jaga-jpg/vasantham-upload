@@ -1,0 +1,122 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vasantham Upload</title>
+<style>
+body{font:16px system-ui,sans-serif;max-width:460px;margin:auto;padding:14px}
+input,button{font:inherit;width:100%;box-sizing:border-box;padding:10px;margin:5px 0}
+button{background:#146c43;color:#fff;border:0;border-radius:8px}
+</style>
+<h2>வசந்தம் – Product Upload</h2>
+<div id="login">
+<input id="email" type="email" placeholder="Staff email">
+<input id="pass" type="password" placeholder="Password">
+<button id="in">Login</button>
+</div>
+<div id="app" hidden>
+<label>Stock எண்ணிக்கை<input id="stock" type="number" min="0"></label>
+<label>1. Front photo<input type="file" accept="image/*" capture="environment" class="f"></label>
+<label>2. Back photo<input type="file" accept="image/*" capture="environment" class="f"></label>
+<label>3. MRP photo<input type="file" accept="image/*" capture="environment" class="f"></label>
+<button id="go">Upload</button>
+</div>
+<p id="msg" role="status"></p>
+<script type="module">
+const V='https://www.gstatic.com/firebasejs/12.4.0/firebase-';
+const {initializeApp}=await import(V+'app.js');
+const {initializeAppCheck,ReCaptchaEnterpriseProvider}=await import(V+'app-check.js');
+const {getAuth,signInWithEmailAndPassword,onAuthStateChanged}=await import(V+'auth.js');
+const {getDatabase,ref,get,set,runTransaction}=await import(V+'database.js');
+const {getAI,getGenerativeModel,GoogleAIBackend}=await import(V+'ai.js');
+
+// இந்த ரெண்டையும் உங்க Firebase Console-ல இருந்து மாத்துங்க
+const firebaseConfig={
+  apiKey:"AIzaSyDTBJjzXxvxx4v8WuvW2gidzRHXv0AS2Ks",
+  authDomain:"vasantham-store-4603e.firebaseapp.com",
+  databaseURL:"https://vasantham-store-4603e-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId:"vasantham-store-4603e",
+  appId:"1:1093603092444:web:c3f6e5fe49c58893b25119"
+};
+const RECAPTCHA_KEY="PASTE";
+
+const app=initializeApp(firebaseConfig);
+if(RECAPTCHA_KEY!=='PASTE')initializeAppCheck(app,{provider:new ReCaptchaEnterpriseProvider(RECAPTCHA_KEY),isTokenAutoRefreshEnabled:true});
+const auth=getAuth(app), db=getDatabase(app);
+const model=getGenerativeModel(getAI(app,{backend:new GoogleAIBackend()}),
+  {model:'gemini-3.8-flash',generationConfig:{responseMimeType:'application/json'}});
+
+const $=id=>document.getElementById(id), files=[...document.querySelectorAll('.f')];
+const say=t=>$('msg').textContent=t;
+$('stock').value=localStorage.getItem('stock')||'';
+$('in').onclick=()=>signInWithEmailAndPassword(auth,$('email').value,$('pass').value).catch(e=>say('Login ஆகல: '+e.code));
+onAuthStateChanged(auth,u=>{$('login').hidden=!!u;$('app').hidden=!u});
+
+async function shrink(file){
+  const b=await createImageBitmap(file), s=Math.min(1,900/Math.max(b.width,b.height));
+  const c=document.createElement('canvas');c.width=b.width*s;c.height=b.height*s;
+  c.getContext('2d').drawImage(b,0,0,c.width,c.height);
+  return c;
+}
+// Plain background-ஐ ஓரத்துல இருந்து வெள்ளை ஆக்கும்
+function whiten(c){
+  const x=c.getContext('2d'),w=c.width,h=c.height,im=x.getImageData(0,0,w,h),d=im.data,seen=new Uint8Array(w*h),q=[];
+  const base=[d[0],d[1],d[2]];
+  for(let i=0;i<w;i++)q.push(i,w*(h-1)+i);
+  for(let j=0;j<h;j++)q.push(j*w,j*w+w-1);
+  while(q.length){
+    const p=q.pop();if(seen[p])continue;seen[p]=1;
+    const k=p*4;if(Math.abs(d[k]-base[0])+Math.abs(d[k+1]-base[1])+Math.abs(d[k+2]-base[2])>70)continue;
+    d[k]=d[k+1]=d[k+2]=255;
+    if(p%w)q.push(p-1);if(p%w<w-1)q.push(p+1);if(p>=w)q.push(p-w);if(p<w*(h-1))q.push(p+w);
+  }
+  x.putImageData(im,0,0);
+}
+const b64=c=>c.toDataURL('image/jpeg',.75).split(',')[1];
+
+async function retry(fn){
+  for(let i=0;;i++){
+    try{return await fn()}catch(e){
+      if(i>=3||!/429|503|overload/i.test(e.message))throw e;
+      say('AI busy. மறுபடி try பண்ணுது… ('+(i+1)+'/3)');
+      await new Promise(r=>setTimeout(r,3000*(i+1)));
+    }
+  }
+}
+async function upload(){
+  const stock=Number($('stock').value);
+  if($('stock').value===''){say('Stock எண்ணிக்கை போடுங்க.');return}
+  if(files.some(f=>!f.files[0])){say('3 photo-வும் எடுங்க.');return}
+  $('go').disabled=true;say('படிக்குது…');
+  try{
+    localStorage.setItem('stock',stock);
+    const cs=await Promise.all(files.map(f=>shrink(f.files[0])));
+    const all=Object.values((await get(ref(db,'catalog/products'))).val()||{});
+    const cats=Object.values((await get(ref(db,'catalog/categories'))).val()||{}).map(c=>typeof c==='string'?c:c.name);
+    const res=await retry(()=>model.generateContent([
+      `Photos of one grocery product. Return JSON {"name":"brand product weight","tamil":"name in Tamil","category":"one of ${JSON.stringify([...new Set([...cats,...all.map(p=>p.category)])])}","description":"short","mrp":number or null}. mrp null if not clearly readable.`,
+      ...cs.map(c=>({inlineData:{mimeType:'image/jpeg',data:b64(c)}}))]));
+    const r=JSON.parse(res.response.text());
+    let mrp=r.mrp;
+    if(!(mrp>0))mrp=Number(prompt('MRP தெரியல. MRP type பண்ணுங்க'));
+    if(!(mrp>0)||!r.name){say('MRP / name இல்ல. Upload பண்ணல.');return}
+    if(all.some(p=>p.name?.toLowerCase()===r.name.toLowerCase())&&!confirm(r.name+' ஏற்கனவே இருக்கு. மறுபடி சேர்க்கவா?'))return;
+    const price=Math.round(mrp*98)/100;
+    const img='i'+[...crypto.getRandomValues(new Uint8Array(10))].map(n=>n.toString(16).padStart(2,'0')).join('');
+    const id=crypto.randomUUID(), uri='cloud:'+img;
+    whiten(cs[0]);
+    const sm=document.createElement('canvas'),k=Math.min(1,400/Math.max(cs[0].width,cs[0].height));
+    sm.width=cs[0].width*k;sm.height=cs[0].height*k;sm.getContext('2d').drawImage(cs[0],0,0,sm.width,sm.height);
+    await set(ref(db,'catalog/images/'+img),sm.toDataURL('image/jpeg',.7).split(',')[1]);
+    const p={category:r.category||'',description:r.description||'',id,sku:id,imageUri:uri,image_uri:uri,
+      isFlashDeal:false,is_flash_deal:false,mrp,name:r.name,price,retail_price:price,stock,stock_qty:stock,
+      tamil:r.tamil||'',wholesaleMinQty:6,wholesale_min_qty:6,wholesalePrice:0,wholesale_price:0};
+    await runTransaction(ref(db,'catalog/products'),cur=>[...Object.values(cur||{}),p]);
+    await set(ref(db,'catalog/version'),Date.now());
+    files.forEach(f=>f.value='');
+    say(`Upload ஆச்சு: ${r.name} – MRP ₹${mrp}, விலை ₹${price}`);
+  }catch(e){say('Error: '+e.message)}
+  finally{$('go').disabled=false}
+}
+$('go').onclick=upload;
+files.forEach(f=>f.onchange=()=>{if(files.every(x=>x.files[0])&&$('stock').value!=='')upload()});
+</script>
